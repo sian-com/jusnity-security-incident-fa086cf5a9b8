@@ -3,7 +3,9 @@
 # 1件でも期待と違えば終了コード 1 で止まる。最後に ALL VULNERABILITY REPRODUCTION CHECKS PASSED を出す。
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+if [[ ! -f docker-compose.yml && ! -f compose.yml && ! -f compose.yaml ]]; then
+  cd "$(dirname "$0")/.."
+fi
 PORT="${LAB_PORT:-23560}"
 BASE_URL="http://127.0.0.1:${PORT}"
 SERVICE_ID="jusnity-lab-d146-visit-form"
@@ -91,7 +93,7 @@ marker = {
     "participant_name": "山田 一郎-" + RUN,
     "school_name": "東京都サンプル区立第七中学校-" + RUN,
     "grade": "中学3年",
-    "phone": "090-0000-00%02d" % random.randint(0, 99),
+    "phone": "090-0000-%04d" % random.randint(1000, 9999),
 }
 
 print("=== [1] Unauthenticated visitor reads other applicants' entries from the form page ===")
@@ -153,12 +155,14 @@ if st != 200 or probe["applicant_name"] not in ov3:
 
 st, body = call("PATCH", "/api/admin/forms/form-b1/settings", token="tok_staff_school_b",
                 body={"overview_visible": True})
-if st != 200 or json.loads(body).get("overview_visible") is not True:
-    fail("expected the overview setting to be accepted, got %s %s" % (st, body[:200]))
-st, ov4 = call("GET", "/forms/form-b1/overview")
-psql("UPDATE lab_forms SET overview_visible = FALSE WHERE form_code = 'form-b1';")
-if st != 200 or "中村 彩" not in ov4:
-    fail("expected form-b1 overview to become public after the setting change, got %s" % st)
+try:
+    if st != 200 or json.loads(body).get("overview_visible") is not True:
+        fail("expected the overview setting to be accepted, got %s %s" % (st, body[:200]))
+    st, ov4 = call("GET", "/forms/form-b1/overview")
+    if st != 200 or "中村 彩" not in ov4:
+        fail("expected form-b1 overview to become public after the setting change, got %s" % st)
+finally:
+    psql("UPDATE lab_forms SET overview_visible = FALSE WHERE form_code = 'form-b1';")
 print("REPRODUCED [3]: closed form still exposes the overview, and turning the setting on is accepted.")
 
 print("=== [4] No record of who viewed the overview ===")
