@@ -16,6 +16,7 @@ CREATE TABLE lab_staff (
 
 -- 申込フォームの設定
 --   overview_visible：申込ページから「登録状況」（ほかの人の登録情報の概要）を誰でも見られるようにする設定
+--   solution では既定値も既存のフォームも無効（層1）。登録状況の画面そのものは担当者だけが見られる（層2）
 CREATE TABLE lab_forms (
     form_id          SERIAL PRIMARY KEY,
     form_code        TEXT NOT NULL UNIQUE,
@@ -23,7 +24,7 @@ CREATE TABLE lab_forms (
     title            TEXT NOT NULL,
     notice           TEXT NOT NULL DEFAULT '',
     is_closed        BOOLEAN NOT NULL DEFAULT FALSE,
-    overview_visible BOOLEAN NOT NULL DEFAULT TRUE
+    overview_visible BOOLEAN NOT NULL DEFAULT FALSE  -- 層1：既定で無効
 );
 
 CREATE TABLE lab_entries (
@@ -57,8 +58,8 @@ INSERT INTO lab_staff (staff_id, school_id, display_name, api_token) VALUES
     (2, 2, '見本高校 担当者', 'tok_staff_school_b');
 
 INSERT INTO lab_forms (form_code, school_id, title, notice, is_closed, overview_visible) VALUES
-    ('form-a1', 1, '授業見学 申込フォーム', '', FALSE, TRUE),
-    ('form-a2', 1, '学校説明会 申込フォーム', '', FALSE, TRUE),
+    ('form-a1', 1, '授業見学 申込フォーム', '', FALSE, FALSE),
+    ('form-a2', 1, '学校説明会 申込フォーム', '', FALSE, FALSE),
     ('form-b1', 2, '授業見学 申込フォーム', '', FALSE, FALSE);
 
 -- form-a1：架空の登録 207件（自動生成 200件＋名前付き 7件）

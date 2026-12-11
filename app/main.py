@@ -1,8 +1,9 @@
-"""教材用の申込フォーム（架空データ）。main ブランチ：脆弱性のある構成。
+"""教材用の申込フォーム（架空データ）。solution ブランチ：多層修正済み。
 
-- 申込ページ /forms/{form_code} と申込 API
-- 登録状況の画面 /forms/{form_code}/overview（設定 overview_visible が有効なら誰でも見られる）
-- 学校の担当者向け API（登録一覧・設定の参照と変更・受付終了）
+- 層1（設定）：overview_visible は既定で無効（db/init.sql）。無効なら申込ページにリンクを出さない
+- 層2（権限）：登録状況の画面は設定の値にかかわらず、フォームの学校の担当者だけに見せる
+- 層3（運用）：設定変更で公開を有効にできない。受付終了で公開を必ず無効にし、変更後の状態を確かめる
+- 層4（記録）：登録状況と登録一覧の許可・拒否を、個人情報とトークンを含めずに lab_access_log へ記録する
 """
 import html
 import os
@@ -17,13 +18,14 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
 SERVICE = "jusnity-lab-d146-visit-form"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 OVERVIEW_LIMIT = 100
 CLOSED_NOTICE = "受付期間は終了しました。"
 GRADES = ("中学1年", "中学2年", "中学3年", "その他")
 PHONE_RE = re.compile(r"^0\d{1,4}-\d{1,4}-\d{3,4}$")
 CODE_RE = re.compile(r"^[a-z0-9-]{1,32}$")
+NO_STORE = {"Cache-Control": "no-store"}
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -66,6 +68,26 @@ def settings_view(form) -> dict:
         "is_closed": form["is_closed"],
         "overview_visible": form["overview_visible"],
     }
+
+
+def write_log(conn, staff, form_code: str, action: str, decision: str, status: int) -> None:
+    """層4：閲覧の記録。氏名・電話番号・トークンは書かない。フォーム番号は形式が正しいものだけそのまま残す"""
+    code = form_code if CODE_RE.match(form_code) else "(invalid)"
+    conn.execute(
+        "INSERT INTO lab_access_log (staff_id, form_code, action, decision, http_status) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        (staff["staff_id"] if staff else None, code, action, decision, status),
+    )
+
+
+def logged_owner_check(conn, request: Request, form_code: str, action: str):
+    """owner_check の結果を記録してから返す"""
+    staff, form, e = owner_check(conn, request, form_code)
+    if e is None:
+        return staff, form, None
+    decision = "denied_unauthenticated" if e.status_code == 401 else "denied_forbidden"
+    write_log(conn, staff, form_code, action, decision, e.status_code)
+    return staff, form, e
 
 
 @app.get("/ready")
@@ -124,7 +146,7 @@ def form_page(form_code: str):
             grade_options="".join(f"<option>{g}</option>" for g in GRADES),
             code=form["form_code"],
         )
-    # 登録状況へのリンクは、設定が有効なら受付中・受付終了のどちらでも出る
+    # 層1：設定が無効（既定）ならリンクを出さない。有効でも画面は担当者だけが開ける（層2）
     if form["overview_visible"]:
         body += (
             f"\n<p><a id=\"overview-link\" href=\"/forms/{form['form_code']}/overview\">"
@@ -198,14 +220,16 @@ def render_overview(conn, form) -> str:
 
 
 @app.get("/forms/{form_code}/overview", response_class=HTMLResponse)
-def overview(form_code: str):
+def overview(form_code: str, request: Request):
     with connect() as conn:
-        form = get_form(conn, form_code)
-        # 設定だけを見て、見る人が誰かは確かめない
-        if form is None or not form["overview_visible"]:
-            return err(404, "not_found")
+        # 層2：設定の値を見る前に、フォームの学校の担当者かを確かめる（既定で拒否）
+        staff, form, e = logged_owner_check(conn, request, form_code, "overview")
+        if e is not None:
+            e.headers["Cache-Control"] = "no-store"
+            return e
         page = render_overview(conn, form)
-    return HTMLResponse(page)
+        write_log(conn, staff, form_code, "overview", "allowed", 200)
+    return HTMLResponse(page, headers=NO_STORE)
 
 
 def owner_check(conn, request: Request, form_code: str):
@@ -222,7 +246,7 @@ def owner_check(conn, request: Request, form_code: str):
 @app.get("/api/admin/forms/{form_code}/entries")
 def admin_entries(form_code: str, request: Request):
     with connect() as conn:
-        staff, form, e = owner_check(conn, request, form_code)
+        staff, form, e = logged_owner_check(conn, request, form_code, "entries")
         if e is not None:
             return e
         rows = conn.execute(
@@ -230,6 +254,7 @@ def admin_entries(form_code: str, request: Request):
             "FROM lab_entries WHERE form_id = %s ORDER BY entry_id",
             (form["form_id"],),
         ).fetchall()
+        write_log(conn, staff, form_code, "entries", "allowed", 200)
     return JSONResponse(
         {"form_code": form["form_code"], "count": len(rows), "entries": rows},
         headers={"Cache-Control": "no-store"},
@@ -256,13 +281,17 @@ def update_settings(form_code: str, body: SettingsIn, request: Request):
         staff, form, e = owner_check(conn, request, form_code)
         if e is not None:
             return e
+        # 層3：登録状況を申込者や外部の人に見せる設定は、変更でも有効にできない
+        if body.overview_visible is True:
+            return err(409, "overview_must_stay_private", NO_STORE)
         notice = form["notice"] if body.notice is None else body.notice
-        visible = form["overview_visible"] if body.overview_visible is None else body.overview_visible
         form = conn.execute(
-            "UPDATE lab_forms SET notice = %s, overview_visible = %s WHERE form_id = %s "
+            "UPDATE lab_forms SET notice = %s, overview_visible = FALSE WHERE form_id = %s "
             "RETURNING form_id, form_code, school_id, title, notice, is_closed, overview_visible",
-            (notice, visible, form["form_id"]),
+            (notice, form["form_id"]),
         ).fetchone()
+        if form["overview_visible"] is not False:
+            return err(500, "post_change_check_failed", NO_STORE)
     return JSONResponse(settings_view(form), headers={"Cache-Control": "no-store"})
 
 
@@ -272,10 +301,12 @@ def close_form(form_code: str, request: Request):
         staff, form, e = owner_check(conn, request, form_code)
         if e is not None:
             return e
-        # 受付終了の表示に変えるだけで、登録状況の公開設定はそのまま残る
+        # 層3：受付終了の表示と一緒に、登録状況の公開を必ず無効にし、変更後の状態を確かめる
         form = conn.execute(
-            "UPDATE lab_forms SET is_closed = TRUE, notice = %s WHERE form_id = %s "
+            "UPDATE lab_forms SET is_closed = TRUE, notice = %s, overview_visible = FALSE WHERE form_id = %s "
             "RETURNING form_id, form_code, school_id, title, notice, is_closed, overview_visible",
             (CLOSED_NOTICE, form["form_id"]),
         ).fetchone()
+        if form["is_closed"] is not True or form["overview_visible"] is not False:
+            return err(500, "post_change_check_failed", NO_STORE)
     return JSONResponse(settings_view(form), headers={"Cache-Control": "no-store"})
