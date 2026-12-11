@@ -82,7 +82,7 @@ docker compose down -v
 
 最後に`ALL FIXED VERIFICATION CHECKS PASSED`が出れば、4層すべての修正と正常系（申込・申込ページ・担当者の登録状況と登録一覧・通常の設定変更・受付終了）を確かめられています。検査の目印（架空の申込の名前など）は実行のたびに変わるので、同じ起動のまま2回続けて流しても同じ結果になります。ready待ちは最大40秒で、このラボの識別子と`variant`が`hardened-solution`であることを確かめます。
 
-`main`の`scripts/reproduce.sh`をこの構成に当てると、申込ページに「登録状況を見る」のリンクが無いため最初の段で失敗します（リポジトリの直下で`git show main:scripts/reproduce.sh > /tmp/reproduce_main.sh && bash /tmp/reproduce_main.sh`）。
+`main`の`scripts/reproduce.sh`をこの構成に当てると、未認証での`/forms/form-a1/overview`取得が`401`で拒否されるため最初の段で失敗します（リポジトリの直下で`bash <(git show main:scripts/reproduce.sh)`）。
 
 ## 関連リンク（Jusnity）
 

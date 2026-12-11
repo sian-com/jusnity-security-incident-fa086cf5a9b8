@@ -72,7 +72,7 @@ def settings_view(form) -> dict:
 
 def write_log(conn, staff, form_code: str, action: str, decision: str, status: int) -> None:
     """層4：閲覧の記録。氏名・電話番号・トークンは書かない。フォーム番号は形式が正しいものだけそのまま残す"""
-    code = form_code if CODE_RE.match(form_code) else "(invalid)"
+    code = form_code if CODE_RE.match(form_code) and not PHONE_RE.match(form_code) else "(invalid)"
     conn.execute(
         "INSERT INTO lab_access_log (staff_id, form_code, action, decision, http_status) "
         "VALUES (%s, %s, %s, %s, %s)",
@@ -225,7 +225,6 @@ def overview(form_code: str, request: Request):
         # 層2：設定の値を見る前に、フォームの学校の担当者かを確かめる（既定で拒否）
         staff, form, e = logged_owner_check(conn, request, form_code, "overview")
         if e is not None:
-            e.headers["Cache-Control"] = "no-store"
             return e
         page = render_overview(conn, form)
         write_log(conn, staff, form_code, "overview", "allowed", 200)
@@ -236,10 +235,10 @@ def owner_check(conn, request: Request, form_code: str):
     """担当者の認証と、そのフォームの学校の担当者かの確認。(staff, form, error) を返す"""
     staff = get_staff(conn, request)
     if staff is None:
-        return None, None, err(401, "authentication_required")
+        return None, None, err(401, "authentication_required", NO_STORE)
     form = get_form(conn, form_code)
     if form is None or form["school_id"] != staff["school_id"]:
-        return staff, None, err(403, "forbidden")
+        return staff, None, err(403, "forbidden", NO_STORE)
     return staff, form, None
 
 

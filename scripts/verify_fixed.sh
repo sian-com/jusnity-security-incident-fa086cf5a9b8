@@ -3,7 +3,9 @@
 # 1件でも期待と違えば終了コード 1 で止まる。最後に ALL FIXED VERIFICATION CHECKS PASSED を出す。
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+if [[ ! -f docker-compose.yml && ! -f compose.yml && ! -f compose.yaml ]]; then
+  cd "$(dirname "$0")/.."
+fi
 PORT="${LAB_PORT:-23560}"
 BASE_URL="http://127.0.0.1:${PORT}"
 SERVICE_ID="jusnity-lab-d146-visit-form"
@@ -96,7 +98,7 @@ marker = {
     "participant_name": "山田 一郎-" + RUN,
     "school_name": "東京都サンプル区立第七中学校-" + RUN,
     "grade": "中学3年",
-    "phone": "090-0000-00%02d" % random.randint(0, 99),
+    "phone": "090-0000-%04d" % random.randint(1000, 9999),
 }
 
 # ---------------------------------------------------------------- layer 1
@@ -149,10 +151,10 @@ try:
                              ("missing form", "/forms/form-zz/overview", OWNER),
                              ("malformed code", "/forms/FORM-A1/overview", OWNER),
                              ("owner on other school's form", "/forms/form-b1/overview", OWNER)):
-        st, body, _ = call("GET", path, token=tok)
+        st, body, hdr = call("GET", path, token=tok)
         expect_json(st, body, 403, {"detail": "forbidden"}, "overview " + label)
-        if marker["applicant_name"] in body or "中村 彩" in body:
-            fail("overview %s leaked entries" % label)
+        if marker["applicant_name"] in body or "中村 彩" in body or hdr.get("cache-control") != "no-store":
+            fail("overview %s: leaked entries or missing no-store" % label)
     st, body, hdr = call("GET", "/forms/form-a1/overview", token=OWNER)
     if st != 200 or marker["applicant_name"] not in body or marker["phone"] not in body:
         fail("owner should read the overview (status %s)" % st)
@@ -161,8 +163,10 @@ try:
     st, body, _ = call("GET", "/api/admin/forms/form-a1/entries", token=OWNER)
     if st != 200 or marker["applicant_name"] not in body:
         fail("owner entries API should still work (status %s)" % st)
-    st, body, _ = call("GET", "/api/admin/forms/form-a1/entries", token=OTHER)
+    st, body, hdr = call("GET", "/api/admin/forms/form-a1/entries", token=OTHER)
     expect_json(st, body, 403, {"detail": "forbidden"}, "entries other school")
+    if hdr.get("cache-control") != "no-store":
+        fail("entries other school must send Cache-Control: no-store")
 finally:
     restored = psql("UPDATE lab_forms SET overview_visible = FALSE WHERE form_code = 'form-a1' RETURNING overview_visible;")
 if restored != "f":
@@ -177,40 +181,45 @@ if flag("form-a1"):
     fail("overview_visible became true after a rejected change")
 notice = "持ち物：上履き-" + RUN
 st, body, _ = call("PATCH", "/api/admin/forms/form-a1/settings", token=OWNER, body={"notice": notice})
-if st != 200:
-    fail("normal settings change should be 200, got %s %s" % (st, body[:200]))
-got = json.loads(body)
-if got.get("notice") != notice or got.get("overview_visible") is not False:
-    fail("unexpected settings after normal change: %r" % got)
-st, body, _ = call("PATCH", "/api/admin/forms/form-a1/settings", token=OTHER, body={"notice": "x"})
-expect_json(st, body, 403, {"detail": "forbidden"}, "settings other school")
-st, body, _ = call("PATCH", "/api/admin/forms/form-a1/settings", body={"notice": "x"})
-expect_json(st, body, 401, {"detail": "authentication_required"}, "settings anonymous")
-psql("UPDATE lab_forms SET notice = '' WHERE form_code = 'form-a1';")
+try:
+    if st != 200:
+        fail("normal settings change should be 200, got %s %s" % (st, body[:200]))
+    got = json.loads(body)
+    if got.get("notice") != notice or got.get("overview_visible") is not False:
+        fail("unexpected settings after normal change: %r" % got)
+    st, body, _ = call("PATCH", "/api/admin/forms/form-a1/settings", token=OTHER, body={"notice": "x"})
+    expect_json(st, body, 403, {"detail": "forbidden"}, "settings other school")
+    st, body, _ = call("PATCH", "/api/admin/forms/form-a1/settings", body={"notice": "x"})
+    expect_json(st, body, 401, {"detail": "authentication_required"}, "settings anonymous")
+finally:
+    psql("UPDATE lab_forms SET notice = '' WHERE form_code = 'form-a1';")
 
 forced = psql("UPDATE lab_forms SET is_closed = FALSE, notice = '', overview_visible = TRUE "
               "WHERE form_code = 'form-a2' RETURNING overview_visible;")
 if forced != "t":
     fail("could not force form-a2 back to open + overview on: %r" % forced)
-st, body, _ = call("POST", "/api/admin/forms/form-a2/close", token=OTHER)
-expect_json(st, body, 403, {"detail": "forbidden"}, "close other school")
-st, body, _ = call("POST", "/api/admin/forms/form-a2/close")
-expect_json(st, body, 401, {"detail": "authentication_required"}, "close anonymous")
-if psql("SELECT is_closed FROM lab_forms WHERE form_code = 'form-a2';") != "f":
-    fail("rejected close requests must not close the form")
-st, body, _ = call("POST", "/api/admin/forms/form-a2/close", token=OWNER)
-if st != 200:
-    fail("owner close should be 200, got %s %s" % (st, body[:200]))
-got = json.loads(body)
-if got.get("is_closed") is not True or got.get("overview_visible") is not False:
-    fail("close must turn the overview off: %r" % got)
-if psql("SELECT is_closed::text || ',' || overview_visible::text FROM lab_forms WHERE form_code = 'form-a2';") != "true,false":
-    fail("DB state after close is not closed + overview off")
-st, page, _ = call("GET", "/forms/form-a2")
-if st != 200 or "受付期間は終了しました" not in page or 'id="overview-link"' in page:
-    fail("closed form page must show the closed notice without the overview link")
-st, body, _ = call("POST", "/api/forms/form-a2/entries", body=marker)
-expect_json(st, body, 409, {"detail": "form_closed"}, "entry on closed form")
+try:
+    st, body, _ = call("POST", "/api/admin/forms/form-a2/close", token=OTHER)
+    expect_json(st, body, 403, {"detail": "forbidden"}, "close other school")
+    st, body, _ = call("POST", "/api/admin/forms/form-a2/close")
+    expect_json(st, body, 401, {"detail": "authentication_required"}, "close anonymous")
+    if psql("SELECT is_closed FROM lab_forms WHERE form_code = 'form-a2';") != "f":
+        fail("rejected close requests must not close the form")
+    st, body, _ = call("POST", "/api/admin/forms/form-a2/close", token=OWNER)
+    if st != 200:
+        fail("owner close should be 200, got %s %s" % (st, body[:200]))
+    got = json.loads(body)
+    if got.get("is_closed") is not True or got.get("overview_visible") is not False:
+        fail("close must turn the overview off: %r" % got)
+    if psql("SELECT is_closed::text || ',' || overview_visible::text FROM lab_forms WHERE form_code = 'form-a2';") != "true,false":
+        fail("DB state after close is not closed + overview off")
+    st, page, _ = call("GET", "/forms/form-a2")
+    if st != 200 or "受付期間は終了しました" not in page or 'id="overview-link"' in page:
+        fail("closed form page must show the closed notice without the overview link")
+    st, body, _ = call("POST", "/api/forms/form-a2/entries", body=marker)
+    expect_json(st, body, 409, {"detail": "form_closed"}, "entry on closed form")
+finally:
+    psql("UPDATE lab_forms SET overview_visible = FALSE WHERE form_code = 'form-a2';")
 print("PASS [3]: enabling overview=409 (DB stays false), normal change=200, close turns overview off in DB.")
 
 # ---------------------------------------------------------------- layer 4
